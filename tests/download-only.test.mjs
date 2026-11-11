@@ -96,6 +96,92 @@ async function startFixture(t,{enabled=true,env={},jobs=[],initialDisk="fixture-
     original,originalBytes,releases,pidFile,output:()=>output};
 }
 
+test('SpotiFLAC 0.7 decimal byte progress keeps a real provider child alive until validated publication', async t=>{
+  const f=await startFixture(t,{env:{NODE_ENV:'test',ACQUISITION_STALL_TIMEOUT_MS:'600',ACQUISITION_MAX_ATTEMPTS:'1'}});
+  const fixture=JSON.parse(await readFile(new URL('./fixtures/spotiflac-0.7.0.json',import.meta.url),'utf8')).records;
+  await writeFile(f.downloader,`#!${process.execPath}
+    import {mkdir,copyFile} from 'node:fs/promises';
+    const records=${JSON.stringify(fixture)};
+    process.stdout.write(records.header);
+    for(const name of ['zero','decimal','advanced','unknownTotal','completed']) {
+      await new Promise(r=>setTimeout(r,220)); process.stdout.write(records[name]);
+    }
+    const out=process.argv[3]+'/Fixture Artist/fixture-0';
+    await mkdir(out,{recursive:true});
+    await copyFile(process.env.FIXTURE_FILES+'/fixture-0.flac',out+'/track.flac');
+  `,{mode:0o755});
+  await f.acquire('fixture-0');
+  const result=await f.terminal('fixture-0');
+  assert.equal(result.status,'complete',result.message);
+  assert.equal(result.trackNumber,1);
+  assert.equal(result.totalTracks,10);
+  assert.deepEqual(await readFile(f.original),f.originalBytes);
+});
+
+test('Python provider headers arrive before exit without an explicit flush', async t=>{
+  const f=await startFixture(t,{env:{NODE_ENV:'test',ACQUISITION_STALL_TIMEOUT_MS:'1000',ACQUISITION_MAX_ATTEMPTS:'1'}});
+  await writeFile(f.downloader,`#!/usr/bin/python3
+import time
+print('│ [1/10] Fixture artist │')
+time.sleep(5)
+`,{mode:0o755});
+  await f.acquire('fixture-0');
+  const rows=await until(f.queue,rows=>rows.some(r=>r.id==='fixture-0'&&(r.trackNumber===1||r.status==='failed')),'header did not arrive');
+  assert.equal(rows.find(r=>r.id==='fixture-0').trackNumber,1);
+  assert.equal(rows.find(r=>r.id==='fixture-0').status,'running');
+  await f.post('/api/acquisitions/cancel?id=fixture-0');
+  assert.equal((await f.terminal('fixture-0')).status,'cancelled');
+});
+
+test('stall retains bounded sanitized provider failure evidence through retries and restart despite noisy output', async t=>{
+  const f=await startFixture(t,{env:{NODE_ENV:'test',ACQUISITION_STALL_TIMEOUT_MS:'500',ACQUISITION_MAX_ATTEMPTS:'2'}});
+  const records=JSON.parse(await readFile(new URL('./fixtures/spotiflac-0.7.0.json',import.meta.url),'utf8')).records;
+  await writeFile(f.downloader,`#!${process.execPath}
+    const records=${JSON.stringify(records)};
+    process.stdout.write(records.header + records.zero);
+    process.stderr.write(records.timeout);
+    let n=0;
+    setInterval(()=>{
+      process.stdout.write(records.header + records.source + records.zero);
+      process.stderr.write('Error: private-title https://fixture.invalid/?token=private-token '+(++n)+'\\n');
+    },40);
+  `,{mode:0o755});
+  await f.acquire('fixture-0');
+  const result=await f.terminal('fixture-0');
+  assert.equal(result.status,'failed');
+  assert.equal(result.attempt,2);
+  assert.match(result.message,/stalled/);
+  assert.ok(Array.isArray(result.providerDiagnostics),'sanitized attempt diagnostics must survive timeout');
+  assert.deepEqual(result.providerDiagnostics.map(d=>d.outcome),['stalled','stalled']);
+  for(const diagnostic of result.providerDiagnostics) {
+    assert.ok(diagnostic.failureClasses.includes('network_timeout'));
+    assert.ok(diagnostic.failureClasses.includes('provider_error'));
+  }
+  assert.ok(JSON.stringify(result.providerDiagnostics).length<1000);
+  const saved=await readFile(join(f.data,'acquisitions.json'),'utf8');
+  for(const secret of ['private-title','fixture.invalid','private-token','Read timed out']) assert.ok(!saved.includes(secret),secret);
+  const diagnostics=result.providerDiagnostics;
+  await f.stop(); await f.start();
+  assert.deepEqual((await f.queue()).find(r=>r.id==='fixture-0').providerDiagnostics,diagnostics);
+  assert.deepEqual(await readdir(f.albums),[]);
+  assert.deepEqual(await readFile(f.original),f.originalBytes);
+});
+
+test('provider nonzero exit publishes only a fixed message and classification, never its raw error', async t=>{
+  const f=await startFixture(t);
+  await writeFile(f.downloader,`#!${process.execPath}
+    process.stderr.write('Error: private-title https://fixture.invalid/?token=private-token');
+    process.exitCode=7;
+  `,{mode:0o755});
+  await f.acquire('fixture-0');
+  const result=await f.terminal('fixture-0');
+  assert.equal(result.status,'failed');
+  assert.equal(result.message,'Download exited with code 7.');
+  assert.deepEqual(result.providerDiagnostics,[{attempt:1,outcome:'exited',exitCode:7,failureClasses:['provider_error']}]);
+  const saved=await readFile(join(f.data,'acquisitions.json'),'utf8');
+  for(const secret of ['private-title','fixture.invalid','private-token']) assert.ok(!saved.includes(secret),secret);
+});
+
 test('protected production download goes through authoritative staging validation, publication, library and range audio', async t=>{
   const f=await startFixture(t);
   const health=await f.get('/api/health');

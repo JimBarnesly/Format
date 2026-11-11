@@ -1,3 +1,4 @@
+import { createProviderProgress } from "./provider-progress.mjs";
 import { createServer } from "node:http";
 import { createReadStream, existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -1641,7 +1642,7 @@ async function runAcquisition(state, release) {
       detached: true,
       // The provider uses ~/.cache directly. Keep it inside the existing
       // writable state island, not the systemd-protected user home.
-      env: downloadOnly ? { ...process.env, HOME: cacheDir } : process.env,
+      env: { ...process.env, ...(downloadOnly ? { HOME: cacheDir } : {}), PYTHONUNBUFFERED: "1" },
       stdio: ["ignore", "pipe", "pipe"]
     }
   );
@@ -1650,34 +1651,12 @@ async function runAcquisition(state, release) {
   const completion = new Promise((resolve) => { resolveCompletion = resolve; });
   activeAcquisitionCompletion = completion;
   child.once("exit", () => { void terminateProcessTree(child); });
-  let tail = "";
-  let lastProgressAt = Date.now();
-  const capture = (chunk) => {
-    const previous = `${state.trackNumber}|${state.progress}|${state.currentTrack}|${state.provider}`;
-    const clean = String(chunk)
-      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
-      .replace(/\r/g, "\n");
-    tail = `${tail}${clean}`.slice(-10000);
-    const trackMatches = [...tail.matchAll(/Track \[(\d+)\/(\d+)\] ([^\n—]+(?:—[^\n]+)?)/g)];
-    const track = trackMatches.at(-1);
-    if (track) {
-      state.trackNumber = Number(track[1]);
-      state.totalTracks = Number(track[2]);
-      state.currentTrack = track[3].trim();
-      state.progress = Math.max(state.progress, Math.round((state.trackNumber - 1) / state.totalTracks * 100));
-      state.message = `Track ${state.trackNumber} of ${state.totalTracks}`;
-    } else {
-      state.message = "Connecting to download providers…";
-    }
-    const sourceMatches = [...tail.matchAll(/\[SOURCE\]\s+([^\n]+)/g)];
-    if (sourceMatches.length) state.provider = sourceMatches.at(-1)[1].trim();
-    const sessionProgress = [...tail.matchAll(/Progress:\s+(\d+)%/g)].at(-1);
-    if (sessionProgress) state.progress = Math.max(state.progress, Number(sessionProgress[1]));
-    const current = `${state.trackNumber}|${state.progress}|${state.currentTrack}|${state.provider}`;
-    if (current !== previous) lastProgressAt = Date.now();
+  const providerProgress = createProviderProgress(state);
+  const capture = (chunk, stream) => {
+    providerProgress.feed(chunk, stream);
   };
   const inactivityTimer = setInterval(() => {
-    if (Date.now() - lastProgressAt < acquisitionStallTimeoutMs) return;
+    if (Date.now() - providerProgress.lastProgressAt < acquisitionStallTimeoutMs) return;
     state.timeoutRequested = true;
     state.message = "Provider stalled; stopping this attempt.";
     void saveAcquisitions();
@@ -1695,8 +1674,8 @@ async function runAcquisition(state, release) {
     } finally { checkingStorage = false; }
   }, 1000) : null;
   storageTimer?.unref();
-  child.stdout.on("data", capture);
-  child.stderr.on("data", capture);
+  child.stdout.on("data", (chunk) => capture(chunk, "stdout"));
+  child.stderr.on("data", (chunk) => capture(chunk, "stderr"));
   child.on("error", (error) => {
     clearInterval(inactivityTimer);
     clearInterval(storageTimer);
@@ -1706,6 +1685,7 @@ async function runAcquisition(state, release) {
     finishAcquisition(state);
   });
   const completeAcquisition = async (code) => {
+    providerProgress.end();
     clearInterval(inactivityTimer);
     clearInterval(storageTimer);
     try { await terminateProcessTree(child); }
@@ -1728,6 +1708,12 @@ async function runAcquisition(state, release) {
       finishAcquisition(state);
       return;
     }
+    state.providerDiagnostics = [...(state.providerDiagnostics || []), {
+      attempt: state.attempt,
+      outcome: state.cancelRequested ? "cancelled" : state.timeoutRequested ? "stalled" : "exited",
+      exitCode: Number.isInteger(code) ? code : null,
+      failureClasses: providerProgress.failureClasses
+    }].slice(-3);
     if (state.timeoutRequested && !state.cancelRequested) {
       delete state.timeoutRequested;
       if (state.attempt < acquisitionMaxAttempts) {
@@ -1796,7 +1782,7 @@ async function runAcquisition(state, release) {
       ? "Added to your library."
       : state.status === "queued"
         ? `${remainingMissing.length} missing track${remainingMissing.length === 1 ? "" : "s"} remaining; continuing track repair.`
-      : (importError?.message || tail.match(/(?:Failed|ERROR|Error):?[^\n]*/g)?.at(-1)
+      : (importError?.message
         || (reportedSuccess && libraryAlbum?.incomplete
           ? `Downloader finished with ${libraryAlbum.missingTracks.length} missing track${libraryAlbum.missingTracks.length === 1 ? "" : "s"}.`
           : reportedSuccess && libraryAlbum && !shadowPublished

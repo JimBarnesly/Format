@@ -1,0 +1,23 @@
+{
+  "providerVersion": "0.7.0",
+  "sourceSha256": {
+    "core/console.py": "479f21609e2f00ef0c98ce2d63cd1134bd3c8623b4bff9d04e11a08b361e1f74",
+    "core/progress.py": "2e656e14a5232199a233a96cc3010c0a61783ad80929f2fc48d38ca03e8240e3"
+  },
+  "records": {
+    "header": "\n┌────────────────────────────────────────────────────────────┐\n│ [1/10] Fixture artist                           │\n│   ↳ Fixture title                                      │\n│   ↳ Fixture album                                      │\n└────────────────────────────────────────────────────────────┘\n",
+    "nextHeader": "\n┌────────────────────────────────────────────────────────────┐\n│ [2/10] Fixture artist                           │\n│   ↳ Other fixture title                                │\n│   ↳ Fixture album                                      │\n└────────────────────────────────────────────────────────────┘\n",
+    "source": "────────────────────────────────────────────────────────────\n  📡  QOBUZ  ·  fixture.invalid  ·  HI_RES_LOSSLESS\n────────────────────────────────────────────────────────────\n",
+    "official": "────────────────────────────────────────────────────────────\n  💎  TIDAL  ·  Official API  ·  LOSSLESS\n────────────────────────────────────────────────────────────\n",
+    "zero": "\r  [░░░░░░░░░░░░░░░░░░░░]   0.0%  0.0/95.4 MB  0.00 MB/s  ETA --:--   ",
+    "decimal": "\r  [░░░░░░░░░░░░░░░░░░░░]   1.1%  1.0/95.4 MB  1.05 MB/s  ETA 01:29   ",
+    "advanced": "\r  [░░░░░░░░░░░░░░░░░░░░]   1.2%  1.1/95.4 MB  0.10 MB/s  ETA 16:28   ",
+    "repeated": "\r  [░░░░░░░░░░░░░░░░░░░░]   1.2%  1.1/95.4 MB  0.00 MB/s  ETA --:--   ",
+    "unknownTotal": "\r  ↓ 1.43 MB  ·  0.29 MB/s   ",
+    "completed": "\r  [████████████████████] 100.0%  1.9/1.9 MB  0.48 MB/s  ETA --:--   \r  ✓ 1.91 MB scaricati in 00:06  ·  media 0.32 MB/s   \n",
+    "timeout": "  ✗  qobuz  ·  fixture.invalid  ·  Read timed out\n",
+    "forbidden": "  ✗  qobuz  ·  fixture.invalid  ·  HTTP 403 Forbidden (Cloudflare/WAF blocked)\n",
+    "rateLimited": "  ✗  tidal  ·  fixture.invalid  ·  HTTP 429 (rate limited)\n",
+    "unknownFailure": "  ✗  qobuz  ·  fixture.invalid  ·  Fixture opaque failure\n"
+  }
+}

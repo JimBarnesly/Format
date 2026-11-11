@@ -82,4 +82,5 @@ class ProviderTests(unittest.TestCase):
         self.assertNotIn('--timeout', invocation)
         self.assertIn('acquisitionStallTimeoutMs', server)
         self.assertIn('terminateProcessTree(child)', server)
-        self.assertIn('env: downloadOnly ? { ...process.env, HOME: cacheDir } : process.env', server)
+        self.assertIn('...(downloadOnly ? { HOME: cacheDir } : {})', server)
+        self.assertIn('PYTHONUNBUFFERED: "1"', server)
