@@ -4,14 +4,16 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#08090c">
-    <title>Format — Your Physical Media, Preserved</title>
+    <title>Format — The Record Store</title>
     <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/record-store.css">
   </head>
-  <body>
+  <body class="store-active">
     <aside class="sidebar">
-      <a class="brand" href="#"><span class="brand-mark">F</span><span>Format</span></a>
+      <a class="brand" href="#store"><span class="brand-mark">F</span><span>Format</span></a>
       <nav>
-        <a class="active" href="#discover" data-page-link="discover"><span>⌂</span> Collection</a>
+        <a class="active" href="#store" data-page-link="store"><span>◉</span> Record store</a>
+        <a href="#discover" data-page-link="discover"><span>⌕</span> Library search</a>
         <a href="#library" data-page-link="library"><span>▦</span> Shelf</a>
         <a href="#downloads" data-page-link="downloads"><span>↓</span> Downloads</a>
         <a href="http://192.168.68.60:4533/" target="_blank"><span>◉</span> Navidrome</a>
@@ -27,7 +29,7 @@
         <div class="mobile-brand"><span class="brand-mark">F</span> Format</div>
         <label class="search">
           <span>⌕</span>
-          <input id="search" type="search" placeholder="Search artists, albums, songs, genres…">
+          <input id="search" type="search" placeholder="Ask the counter for an artist or album…" aria-label="Search artists and albums">
           <kbd>/</kbd>
         </label>
         <span id="rescan-status" class="rescan-status" role="status" aria-live="polite"></span>
@@ -36,13 +38,82 @@
         </div>
         <button id="rescan" class="icon-button" title="Rescan library">↻</button>
         <div class="mobile-tabs">
-          <a href="#discover" data-page-link="discover">Discover</a>
+          <a class="active" href="#store" data-page-link="store">Record store</a>
+          <a href="#discover" data-page-link="discover">Search</a>
           <a href="#library" data-page-link="library">Library</a>
           <a href="#downloads" data-page-link="downloads">Downloads</a>
         </div>
       </header>
 
-      <div id="page-discover" class="page active-page">
+      <div id="page-store" class="page shop-page active-page">
+        <div class="shop-masthead"><span>FORMAT / THE RECORD STORE</span><span class="shop-open"><i></i> ALWAYS OPEN</span></div>
+        <section class="shop-intro" aria-labelledby="store-title">
+          <div class="shop-intro-copy">
+            <p class="shop-kicker">GOOD MUSIC. A LITTLE SERENDIPITY.</p>
+            <h1 id="store-title">Come in.<br>Find your next <em>record.</em></h1>
+            <p id="store-visit-note">A small shop with a changing selection. Come back in a few days and see what’s new.</p>
+            <button class="shop-button shop-button-dark" type="button" data-shop-scroll="#store-browse">Dig through the crates <span aria-hidden="true">↗</span></button>
+          </div>
+          <div class="shop-window" aria-hidden="true">
+            <div class="shop-vinyl"><div class="shop-vinyl-label"><span>FORMAT</span><strong>33⅓</strong><small>SIDE A / PLAY IT WHOLE</small></div></div>
+            <div class="shop-window-note">The good stuff<br>is in the crates.</div>
+          </div>
+        </section>
+        <div class="shop-ledger">
+          <span><strong id="store-stock-count">—</strong> records on the shelves</span>
+          <span id="store-library-profile">Your record collection gives the staff a starting point.</span>
+        </div>
+        <nav class="shop-sections" aria-label="Record store sections">
+          <button type="button" data-shop-scroll="#store-staff">01 <span>Staff picks</span></button>
+          <button type="button" data-shop-scroll="#store-browse">02 <span>Browse the crates</span></button>
+          <button type="button" data-shop-scroll="#store-counter">03 <span>The counter</span><small id="store-order-count">00</small></button>
+        </nav>
+        <div id="store-notice" class="shop-notice" role="status" aria-live="polite" hidden></div>
+        <button id="store-retry" class="shop-button shop-retry" type="button" hidden>Try the shop again</button>
+
+        <section id="store-staff" class="shop-section" aria-labelledby="store-staff-title">
+          <div class="shop-section-heading">
+            <div><p class="shop-kicker">A FEW WE THINK YOU’LL LIKE</p><h2 id="store-staff-title">Staff picks<span class="shop-heading-star" aria-hidden="true">✳</span></h2></div>
+            <button id="store-refresh" class="shop-button shop-button-outline" type="button">Ask the staff</button>
+          </div>
+          <p id="store-provider-note" class="shop-section-copy" role="status">Checking your collection for a few good connections…</p>
+          <div id="store-staff-picks" class="shop-record-grid shop-staff-grid"><div class="shop-empty"><strong>Opening the shop…</strong><p>The staff are getting the shelves ready.</p></div></div>
+        </section>
+
+        <section id="store-browse" class="shop-section shop-browse" aria-labelledby="store-browse-title">
+          <div class="shop-section-heading">
+            <div><p class="shop-kicker">TAKE YOUR TIME. HAVE A FLICK THROUGH.</p><h2 id="store-browse-title">Browse the crates</h2></div>
+            <label class="shop-genre-select">PICK A GENRE<select id="store-genre" aria-label="Choose a record genre"><option value="">Loading genres…</option></select></label>
+          </div>
+          <div id="store-genre-tabs" class="shop-genre-tabs" aria-label="Genres in your collection"></div>
+          <div class="shop-crate-divider"><strong id="store-crate-name">The crates</strong><span id="store-crate-count">Checking stock…</span></div>
+          <p id="store-browse-status" class="shop-section-copy" role="status" aria-live="polite"></p>
+          <div id="store-crate" class="shop-record-grid"><div class="shop-empty"><strong>A place for the next discovery</strong><p>Our stock changes gradually, just like a real record shop.</p></div></div>
+          <p class="shop-footnote">Records come and go as other customers browse. Refreshing won’t reshuffle the shelves. Your own library is always yours.</p>
+        </section>
+
+        <section id="store-counter" class="shop-section shop-counter" aria-labelledby="store-counter-title">
+          <div class="shop-section-heading"><div><p class="shop-kicker">CAN’T FIND SOMETHING?</p><h2 id="store-counter-title">Ask at the counter.</h2></div><span class="shop-stamp">SPECIAL<br>ORDERS</span></div>
+          <p class="shop-counter-copy">Tell us the artist or album you’re after. If it’s off the shelves, we’ll order it in. Allow a few days — when it arrives, we’ll keep it here for you.</p>
+          <form id="store-order-form" class="shop-order-form" role="search">
+            <label for="store-order-query" class="shop-sr-only">Artist or album to order</label>
+            <input id="store-order-query" type="search" maxlength="200" placeholder="An artist, an album, something you’ve been looking for…" autocomplete="off" required minlength="2">
+            <button id="store-order-submit" class="shop-button shop-button-dark" type="submit">Ask the staff <span aria-hidden="true">↗</span></button>
+          </form>
+          <p id="store-search-status" class="shop-section-copy" role="status" aria-live="polite">Special orders are part of the simulated shop. No money changes hands.</p>
+          <div id="store-search-results" class="shop-record-grid shop-search-grid"></div>
+          <div class="shop-counter-heading"><h3>Your order slips</h3><span>SET ASIDE WITH YOUR NAME ON IT</span></div>
+          <div id="store-orders" class="shop-orders"><div class="shop-empty"><strong>Nothing on order</strong><p>Your special orders will be kept here.</p></div></div>
+          <div id="store-chosen-wrap" hidden>
+            <div class="shop-counter-heading"><h3>Chosen records</h3><button id="store-view-downloads" class="shop-text-button" type="button">View downloads ↗</button></div>
+            <p class="shop-section-copy">Choosing an album adds it to the download queue. It becomes playable when its audio is available and verified in your local library.</p>
+            <div id="store-chosen" class="shop-chosen"></div>
+          </div>
+        </section>
+        <footer class="shop-footer"><strong>Format.</strong><span>ONE ALBUM AT A TIME.</span><span>See you next time.</span></footer>
+      </div>
+
+      <div id="page-discover" class="page">
       <section class="hero">
         <div class="hero-art" id="hero-art"></div>
         <div class="hero-shade"></div>
@@ -57,7 +128,7 @@
         </div>
       </section>
 
-      <section class="shelf">
+      <section class="shelf hidden">
         <div class="section-heading">
           <div><span class="eyebrow">BASED ON YOUR LIBRARY</span><h2>Artists to explore</h2></div>
           <div class="heading-actions"><span class="source-note">Recommendations via Last.fm</span><button id="refresh-recommendations" class="refresh-button">↻ Refresh</button></div>
@@ -65,7 +136,7 @@
         <div id="recommendations" class="cards recommendation-cards"></div>
       </section>
 
-      <section class="shelf">
+      <section class="shelf hidden">
         <div class="section-heading">
           <div><span class="eyebrow">SIMILAR ALBUM</span><h2>Automatic discovery</h2><p>Choose a random library album and download a similar artist's album.</p></div>
           <div class="heading-actions"><span id="discovery-count" class="source-note">0 suggestions</span><button id="acquire-similar" class="refresh-button">↓ Download similar album</button><button id="refresh-discovery" class="refresh-button">↻ Suggest only</button></div>

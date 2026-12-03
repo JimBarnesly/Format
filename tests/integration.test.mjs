@@ -883,13 +883,36 @@ test("serves the application and bootstrap state", async () => {
   const page = await fetch(`${baseUrl}/`);
   assert.equal(page.status, 200);
   const html = await page.text();
-  assert.match(html, /Search artists, albums, songs, genres/);
+  assert.match(html, /id="search"[^>]+type="search"/);
+  assert.match(html, /id="page-store"[^>]+active-page/);
   assert.match(html, /id="rate-limit-clock"/);
   assert.match(html, /id="download-queue"/);
   const { response, body } = await json("/api/bootstrap");
   assert.equal(response.status, 200);
   assert.equal(body.libraryScan.inProgress, false);
   assert.ok(body.library.updatedAt);
+});
+
+test("record store serves persistent real-library stock and plays owned records without acquisition", async () => {
+  const { body: realLibrary } = await json("/api/library");
+  const first = await json("/api/store");
+  assert.equal(first.response.status, 200);
+  assert.equal(first.body.profile.albumCount, realLibrary.albums.length);
+  const next = await json("/api/store");
+  assert.deepEqual(next.body.stock.map((record) => record.id), first.body.stock.map((record) => record.id));
+  const local = first.body.stock.find((record) => record.playable);
+  assert.ok(local);
+  assert.ok(realLibrary.albums.some((album) => album.id === local.localAlbumId));
+  const response = await fetch(`${baseUrl}/api/store/collect`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ recordId: local.id })
+  });
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.localAlbumId, local.localAlbumId);
+  assert.equal(result.acquisition, undefined);
+  const preserved = (await json("/api/library")).body;
+  assert.equal(preserved.albums.length, realLibrary.albums.length);
+  assert.ok(preserved.albums.find((album) => album.id === local.localAlbumId));
 });
 
 test("groups inconsistent release years without deleting conflicting numbered tracks", async () => {
