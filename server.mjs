@@ -5,6 +5,10 @@ import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import { createRecordStore } from "./record-store.mjs";
+import { createStoreCatalogue } from "./store-catalogue.mjs";
+import { createRecordStoreHandler } from "./record-store-http.mjs";
 import { publishAlbumDirectory } from "./album-publisher.mjs";
 import { quarantinePreview } from "./staging-quarantine.mjs";
 import { readStagingInventory } from "./acquisition-inventory.mjs";
@@ -72,6 +76,7 @@ let acquisitionRetryTimer = null;
 let approvalAnalysisPromise = null;
 let shadowReconciliationPromise = null;
 let lastMusicBrainzRequestAt = 0;
+let musicBrainzQueue = Promise.resolve();
 
 const albumKey = (artist, title) => `${normalized(artist)}\0${normalized(canonicalAlbumTitle(title))}`;
 const acquisitionPriorities = { manual: 10, approved_repair: 20, automatic_repair: 30, discovery: 40 };
@@ -113,18 +118,22 @@ function responseError(response, label) {
 }
 
 async function fetchWithRetry(url, options = {}, label = new URL(url).hostname) {
-  const { timeoutMs, ...requestOptions } = options;
+  const { timeoutMs, beforeAttempt, ...requestOptions } = options;
   let lastError;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
+      requestOptions.signal?.throwIfAborted();
+      await beforeAttempt?.();
+      const signals = [requestOptions.signal, timeoutMs ? AbortSignal.timeout(timeoutMs) : null].filter(Boolean);
       const response = await fetch(url, {
         ...requestOptions,
-        signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : requestOptions.signal
+        signal: signals.length ? AbortSignal.any(signals) : undefined
       });
       if (response.ok) return response;
       throw responseError(response, label);
     } catch (error) {
       lastError = error;
+      if (requestOptions.signal?.aborted) throw error;
       if (error.status === 429) {
         triggerLookupRateLimit(error.retryAfterMs);
         throw error;
@@ -133,7 +142,7 @@ async function fetchWithRetry(url, options = {}, label = new URL(url).hostname) 
         || (Number.isInteger(error.status) && error.status >= 500)
         || /timeout|aborted|fetch failed/i.test(error.message);
       if (!transient || attempt === 2) throw error;
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 1000 * (2 ** attempt)));
+      await delay(1000 * (2 ** attempt), undefined, { signal: requestOptions.signal });
     }
   }
   throw lastError;
@@ -2243,18 +2252,40 @@ async function acquireRandomSimilarAlbum() {
   return queueAlbum(item.id, catalogueReleases.get(item.id), "discovery");
 }
 
-async function musicBrainz(path) {
-  const waitMs = Math.max(0, 1100 - (Date.now() - lastMusicBrainzRequestAt));
-  if (waitMs) await new Promise((resolveDelay) => setTimeout(resolveDelay, waitMs));
-  lastMusicBrainzRequestAt = Date.now();
-  const response = await fetchWithRetry(`https://musicbrainz.org/ws/2${path}`, {
-    headers: {
-      "accept": "application/json",
-      "user-agent": "GatewayMusicBrowser/0.1 (local music library browser)"
-    },
-    timeoutMs: 30_000
-  }, "MusicBrainz");
-  return response.json();
+async function musicBrainz(path, { signal, timeoutMs = 30_000 } = {}) {
+  // All consumers share one queue, including retries. Concurrent store, search,
+  // and metadata requests must not wake from independent timers together.
+  const operation = musicBrainzQueue.then(async () => {
+    signal?.throwIfAborted();
+    if (lookupRateLimitState().active) {
+      throw Object.assign(new Error("MusicBrainz lookups are cooling down."), { status: 429 });
+    }
+    const response = await fetchWithRetry(`https://musicbrainz.org/ws/2${path}`, {
+      headers: {
+        "accept": "application/json",
+        "user-agent": "Format/0.1 (https://github.com/JimBarnesly/Format)"
+      },
+      signal,
+      timeoutMs,
+      beforeAttempt: async () => {
+        const waitMs = Math.max(0, 1100 - (Date.now() - lastMusicBrainzRequestAt));
+        if (waitMs) await delay(waitMs, undefined, { signal });
+        signal?.throwIfAborted();
+        lastMusicBrainzRequestAt = Date.now();
+      }
+    }, "MusicBrainz");
+    return response.json();
+  });
+  musicBrainzQueue = operation.catch(() => {});
+  if (!signal) return operation;
+  signal.throwIfAborted();
+  let abort;
+  const aborted = new Promise((resolveAbort, rejectAbort) => {
+    abort = () => rejectAbort(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try { return await Promise.race([operation, aborted]); }
+  finally { signal.removeEventListener("abort", abort); }
 }
 
 async function searchCatalogue(query) {
@@ -2451,9 +2482,59 @@ async function streamAudio(id, request, response) {
   pipeMediaStream(source.createReadStream({ start, end }), response);
 }
 
+async function initializeRecordStore() {
+  try {
+    const recordStore = await createRecordStore({
+      file: join(dataDir, "record-store.json"),
+      crateSize: Number(process.env.STORE_CRATE_SIZE || 24),
+      dailyTurnover: Number(process.env.STORE_DAILY_TURNOVER || 0.08),
+      orderMinDays: Number(process.env.STORE_ORDER_MIN_DAYS || 2),
+      orderMaxDays: Number(process.env.STORE_ORDER_MAX_DAYS || 5)
+    });
+    const storeCatalogue = createStoreCatalogue({
+      musicBrainz,
+      cacheFile: join(dataDir, "store-catalogue-cache.json"),
+      testMode: testMode || process.env.STORE_OFFLINE === "true"
+    });
+    return createRecordStoreHandler({
+      store: recordStore,
+      catalogue: storeCatalogue,
+      getLibrary: () => initialLibraryScanComplete ? library : undefined,
+      getAcquisition: (id, record) => acquisitionState.get(id) || [...acquisitionState.values()]
+        .find((item) => record && albumKey(item.artist, item.title) === albumKey(record.artist, record.title)),
+      acquire: async (record) => {
+        if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(record.id)) {
+          throw new Error("This record is no longer in the local library. Rescan the library before choosing it again.");
+        }
+        const previous = acquisitionState.get(record.id);
+        if (previous?.status === "complete" && !albumIsCompleteInLibrary(previous)) {
+          previous.status = "failed";
+          previous.message = "The previously acquired files are no longer available. Retrying from the counter.";
+        }
+        const queued = queueAlbum(record.id, {
+          id: record.id, artist: record.artist, title: record.title, year: record.year
+        }, "manual");
+        await Promise.all([saveAcquisitions(), saveShadowAlbums()]);
+        return queued;
+      }
+    });
+  } catch (error) {
+    // A damaged shop file must not disable the existing owned-media player.
+    // Preserve the file for recovery rather than silently resetting orders.
+    console.error("Record store could not be opened; existing data was preserved:", error.message);
+    return async (request, response, url) => {
+      if (url.pathname !== "/api/store" && !url.pathname.startsWith("/api/store/")) return false;
+      sendJson(response, 503, { error: "The store data could not be opened. Your library is available; the saved shop data has been preserved for recovery." });
+      return true;
+    };
+  }
+}
+const handleRecordStore = await initializeRecordStore();
+
 const server = createServer(async (request, response) => {
   try {
     const url = new URL(request.url, `http://${request.headers.host}`);
+    if (await handleRecordStore(request, response, url)) return;
     if (url.pathname === "/api/library") return sendJson(response, 200, library);
     if (url.pathname === "/api/bootstrap") {
       return sendJson(response, 200, {

@@ -1,4 +1,7 @@
 import { createPlaybackContinuity, createPlaybackStatusAnnouncer } from "./playback-continuity.js";
+import { initRecordStore } from "./record-store.js";
+
+let recordStore = null;
 
 const state = { library: null, queue: [], index: -1, album: null, playingAlbum: null, playingArtworkUrl: null };
 let coverFlowCleanup = () => {};
@@ -30,7 +33,7 @@ function requestPlayback(element = audio) {
     announcePlaybackStatus("Playback could not start automatically. Press play to continue.");
   });
 }
-const pages = new Set(["discover", "library", "downloads"]);
+const pages = new Set(["store", "discover", "library", "downloads"]);
 let lookupRateLimit = { active: false, until: null, remainingMs: 0 };
 const acquisitionBadges = new Map();
 let lastActiveDownloadId = null;
@@ -73,11 +76,15 @@ async function refreshRateLimitClock() {
 }
 
 function showPage(name, updateHash = true) {
-  const page = pages.has(name) ? name : "discover";
+  const page = pages.has(name) ? name : "store";
   const wasLibrary = Boolean(document.querySelector("#page-library.active-page"));
   document.querySelectorAll(".page").forEach((node) => node.classList.toggle("active-page", node.id === `page-${page}`));
   document.querySelectorAll("[data-page-link]").forEach((node) => node.classList.toggle("active", node.dataset.pageLink === page));
   if (updateHash && location.hash !== `#${page}`) history.pushState(null, "", `#${page}`);
+  document.body.classList.toggle("store-active", page === "store");
+  $("#search").placeholder = page === "store" ? "Ask the counter for an artist or album…" : "Search your artists, albums, songs, genres…";
+  if (page === "store") void recordStore?.enter();
+  else recordStore?.leave();
   window.scrollTo({ top: 0, behavior: "smooth" });
   if (page === "library") requestAnimationFrame(() => {
     if (!wasLibrary) enterLibraryAtAlbum();
@@ -362,7 +369,7 @@ async function openCatalogueAlbum(album) {
   $("#dialog-meta").textContent = `${album.artist}${album.year ? ` · ${album.year}` : ""} · Loading track listing…`;
   $("#dialog-cover").style.backgroundImage = `url("${album.cover || ""}")`;
   $("#dialog-tracks").innerHTML = '<div class="catalogue-status">Loading MusicBrainz track listing…</div>';
-  $("#dialog-play").textContent = "↓ Add to library";
+  $("#dialog-play").textContent = "Ask at the counter";
   $("#dialog-play").classList.remove("hidden");
   $("#dialog-download").classList.add("hidden");
   $("#dialog-edit").classList.add("hidden");
@@ -627,13 +634,10 @@ function renderDiscoveries(items) {
     node.addEventListener("click", (event) => {
       if (!event.target.closest("button")) openCatalogueAlbum(item);
     });
-    node.querySelector(".approve").onclick = async () => {
-      const response = await fetch(`/api/discoveries/approve?id=${encodeURIComponent(item.id)}`, { method: "POST" });
-      const result = await response.json();
-      if (!response.ok) return window.alert(result.error || "Could not queue this album.");
-      updateDownloadPanel(result);
-      watchAcquisition(item.id, null);
-      await loadDiscoveries();
+    node.querySelector(".approve").textContent = "Ask at the counter";
+    node.querySelector(".approve").onclick = () => {
+      showPage("store");
+      void recordStore?.search(`${item.artist} ${item.title}`);
     };
     node.querySelector(".dismiss").onclick = async () => {
       await fetch(`/api/discoveries/dismiss?id=${encodeURIComponent(item.id)}`, { method: "POST" });
@@ -1105,19 +1109,9 @@ async function search(query) {
 $("#dialog-play").onclick = () => {
   if (state.albumPreview) {
     const album = state.albumPreview;
-    const button = $("#dialog-play");
-    button.disabled = true;
-    button.textContent = "QUEUING…";
-    fetch(`/api/acquire-album?id=${encodeURIComponent(album.id)}`, { method: "POST" })
-      .then(async (response) => ({ response, result: await response.json() }))
-      .then(({ response, result }) => {
-        if (!response.ok) throw new Error(result.error || "Could not queue this album.");
-        updateDownloadPanel(result);
-        watchAcquisition(album.id, null);
-        $("#album-dialog").close();
-      })
-      .catch((error) => window.alert(error.message))
-      .finally(() => { button.disabled = false; button.textContent = "↓ Add to library"; });
+    $("#album-dialog").close();
+    showPage("store");
+    void recordStore?.search(`${album.artist || ""} ${album.title}`.trim());
     return;
   }
   const album = state.album;
@@ -1172,7 +1166,10 @@ $("#search").oninput = (event) => {
     $("#search-results").classList.add("hidden");
     return;
   }
-  searchTimer = setTimeout(() => search(value), 450);
+  searchTimer = setTimeout(() => {
+    if (document.querySelector("#page-store.active-page")) void recordStore?.search(value);
+    else void search(value);
+  }, 600);
 };
 $("#rescan").onclick = async () => {
   const button = $("#rescan");
@@ -1191,6 +1188,7 @@ $("#rescan").onclick = async () => {
     state.library = bootstrap.library;
     renderLibrary(bootstrap.featuredIndex);
     renderRecommendations(bootstrap.recommendations);
+    if (document.querySelector("#page-store.active-page")) await recordStore?.refresh();
     status.textContent = "Library updated";
   } catch (error) {
     status.textContent = error.message;
@@ -1202,26 +1200,12 @@ $("#rescan").onclick = async () => {
 };
 $("#refresh-recommendations").onclick = refreshRecommendations;
 $("#refresh-discovery").onclick = refreshDiscovery;
-$("#acquire-similar").onclick = async () => {
-  const button = $("#acquire-similar");
-  button.disabled = true;
-  button.textContent = "Finding album…";
-  try {
-    const response = await fetch("/api/discoveries/acquire-random", { method: "POST" });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "Could not queue a similar album.");
-    updateDownloadPanel(result);
-    watchAcquisition(result.id, null);
-    renderQueueSummary(await fetch("/api/acquisitions").then((value) => value.json()));
-  } finally {
-    button.disabled = false;
-    button.textContent = "↓ Download similar album";
-  }
-};
+$("#acquire-similar").onclick = () => showPage("store");
 document.addEventListener("keydown", (event) => {
   const libraryFlow = $("#albums");
   const editingText = event.target instanceof HTMLInputElement
     || event.target instanceof HTMLTextAreaElement
+    || event.target instanceof HTMLSelectElement
     || event.target?.isContentEditable;
   if (!editingText
     && !$("#album-dialog").open
@@ -1231,7 +1215,7 @@ document.addEventListener("keydown", (event) => {
     libraryFlow.onkeydown?.(event);
     return;
   }
-  if (event.key === "/" && document.activeElement !== $("#search")) {
+  if (event.key === "/" && !editingText && document.activeElement !== $("#search")) {
     event.preventDefault();
     $("#search").focus();
   }
@@ -1252,6 +1236,8 @@ window.addEventListener("keydown", (event) => {
 window.addEventListener("keydown", (event) => {
   const typing = event.target instanceof HTMLInputElement
     || event.target instanceof HTMLTextAreaElement
+    || event.target instanceof HTMLSelectElement
+    || Boolean(event.target?.closest("button, a, select"))
     || event.target?.isContentEditable;
   if (typing || event.ctrlKey || event.metaKey || event.altKey) return;
   const key = event.key.toLowerCase();
@@ -1365,6 +1351,9 @@ try {
   $("#hero-copy").textContent = `${error.message}. Refresh to try again.`;
   $("#rescan-status").textContent = "Connection failed";
   $("#rescan-status").classList.add("error");
+  $("#store-notice").textContent = "The library server is unavailable. We’ll try opening the shop again in a moment.";
+  $("#store-notice").hidden = false;
+  $("#store-notice").classList.add("shop-notice-error");
   setTimeout(() => location.reload(), 5000);
   throw error;
 }
@@ -1374,6 +1363,20 @@ renderRateLimitClock();
 renderLibrary(bootstrap.featuredIndex);
 renderRecommendations(bootstrap.recommendations);
 renderDiscoveries(bootstrap.discoveries);
+recordStore = initRecordStore({
+  getLibrary: () => state.library,
+  refreshLibrary: async () => {
+    const response = await fetch("/api/library", { cache: "no-store" });
+    if (!response.ok) throw new Error("Could not refresh your library. Try playing this album again shortly.");
+    state.library = await response.json();
+    renderLibrary();
+    return state.library;
+  },
+  playAlbum: (album) => playTrackIds(album.trackIds, 0, album),
+  openAlbum,
+  showDownloads: () => showPage("downloads"),
+  showStore: () => showPage("store")
+});
 showPage(location.hash.slice(1), false);
 {
   const activeAcquisitions = bootstrap.acquisitions;
@@ -1400,6 +1403,7 @@ if (bootstrap.libraryScan.inProgress) {
       renderRecommendations(refreshed.recommendations);
     }
     $("#library-count").textContent = `${state.library.albums.length} albums · ${state.library.tracks.length} tracks`;
+    if (document.querySelector("#page-store.active-page")) await recordStore?.refresh();
   })().catch(() => {
     $("#library-count").textContent = "Library scan status unavailable";
   });
