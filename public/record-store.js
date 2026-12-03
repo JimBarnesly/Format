@@ -12,9 +12,10 @@ function element(tag, className, text) {
   return node;
 }
 
-function button(text, action, className = "shop-button") {
+function button(text, action, className = "shop-button", focusKey) {
   const node = element("button", className, text);
   node.type = "button";
+  if (focusKey) node.dataset.shopFocusKey = focusKey;
   node.addEventListener("click", action);
   return node;
 }
@@ -72,6 +73,25 @@ export function initRecordStore({ getLibrary, refreshLibrary, playAlbum, openAlb
   const receiptFor = (record) => (snapshot?.collection || []).find((item) => item.recordId === record.id || sameRecord(item.record, record));
   const libraryAlbum = (record) => (getLibrary()?.albums || []).find((album) => record.localAlbumId === album.id
     || (labelKey(album.artist) === labelKey(record.artist) && labelKey(album.title) === labelKey(record.title)));
+
+  function replaceContents(selector, children) {
+    const container = $(selector);
+    const active = document.activeElement;
+    const focused = container.contains(active) ? active : null;
+    const previous = focused ? [...container.querySelectorAll("[data-shop-focus-key]")] : [];
+    const index = previous.indexOf(focused);
+    container.replaceChildren(...children);
+    if (!focused) return;
+    // Polls replace the cards; keep the same action focused even if records move.
+    const controls = [...container.querySelectorAll("[data-shop-focus-key]")].filter((node) => !node.disabled);
+    let target = controls.find((node) => node.dataset.shopFocusKey === focused.dataset.shopFocusKey)
+      || controls[Math.min(Math.max(index, 0), controls.length - 1)];
+    if (!target) {
+      target = container.closest("section")?.querySelector("h2, h3") || container;
+      target.tabIndex = -1;
+    }
+    target.focus({ preventScroll: true });
+  }
 
   function notice(message, error = false) {
     const node = $("#store-notice");
@@ -197,7 +217,7 @@ export function initRecordStore({ getLibrary, refreshLibrary, playAlbum, openAlb
     const artwork = sleeve(record);
     const local = libraryAlbum(record);
     if (local) {
-      const preview = button("", () => openAlbum(local), "shop-sleeve-button");
+      const preview = button("", () => openAlbum(local), "shop-sleeve-button", `preview:${record.id}`);
       preview.setAttribute("aria-label", `View ${record.title} by ${record.artist}`);
       preview.append(artwork);
       node.append(preview);
@@ -214,7 +234,7 @@ export function initRecordStore({ getLibrary, refreshLibrary, playAlbum, openAlb
     const order = orderFor(record);
     const badge = (local || record.owned) ? "In your library" : order?.status === "ready" ? "Reserved for you" : order ? "On order" : isStocked(record) ? "On the shelf" : receiptFor(record) ? "Chosen at the counter" : "Special order";
     info.append(element("span", `shop-availability${local ? " shop-owned" : ""}`, badge));
-    const action = button(pending.has(record.id) ? "One moment…" : actionLabel(record), () => { void choose(record); });
+    const action = button(pending.has(record.id) ? "One moment…" : actionLabel(record), () => { void choose(record); }, "shop-button", `choose:${record.id}`);
     action.disabled = pending.has(record.id) || order?.status === "ordered" || ["queued", "resolving", "running"].includes(receiptFor(record)?.acquisition?.status);
     action.setAttribute("aria-label", `${action.textContent}: ${record.title} by ${record.artist}`);
     info.append(action);
@@ -241,8 +261,8 @@ export function initRecordStore({ getLibrary, refreshLibrary, playAlbum, openAlb
     select.value = selectedGenre;
     const popular = (snapshot?.profile?.genres || []).slice(0, 5).map((genre) => genre.name).filter(Boolean);
     const quickGenres = popular.length ? popular : supplied.filter((genre) => genre.count > 0).slice(0, 5).map((genre) => genre.name);
-    $("#store-genre-tabs").replaceChildren(...quickGenres.map((name) => {
-      const node = button(name, () => { void browse(name); }, "shop-genre-tab");
+    replaceContents("#store-genre-tabs", quickGenres.map((name) => {
+      const node = button(name, () => { void browse(name); }, "shop-genre-tab", `genre:${labelKey(name)}`);
       node.setAttribute("aria-pressed", String(labelKey(selectedGenre) === labelKey(name)));
       return node;
     }));
@@ -251,7 +271,7 @@ export function initRecordStore({ getLibrary, refreshLibrary, playAlbum, openAlb
   function renderOrders() {
     const orders = (snapshot.orders || []).filter((order) => ["ordered", "ready"].includes(order.status));
     $("#store-order-count").textContent = orders.length ? String(orders.length).padStart(2, "0") : "00";
-    $("#store-orders").replaceChildren(...(orders.length ? orders.map((order) => {
+    replaceContents("#store-orders", orders.length ? orders.map((order) => {
       const record = order.record;
       const node = element("article", `shop-order-slip${order.status === "ready" ? " shop-order-ready" : ""}`);
       node.append(sleeve(record, true));
@@ -262,7 +282,7 @@ export function initRecordStore({ getLibrary, refreshLibrary, playAlbum, openAlb
       node.append(details);
       const actions = element("div", "shop-order-actions");
       if (order.status === "ready") {
-        const collect = button(pending.has(record.id) ? "Collecting…" : "Collect", () => { void choose(record); });
+        const collect = button(pending.has(record.id) ? "Collecting…" : "Collect", () => { void choose(record); }, "shop-button", `collect:${order.id}`);
         collect.disabled = pending.has(record.id);
         actions.append(collect);
       } else {
@@ -275,19 +295,19 @@ export function initRecordStore({ getLibrary, refreshLibrary, playAlbum, openAlb
             notice(`Order for “${record.title}” cancelled.`);
           } catch (error) { notice(error.message, true); }
           finally { pending.delete(order.id); renderOrders(); }
-        }, "shop-text-button");
+        }, "shop-text-button", `cancel:${order.id}`);
         cancel.disabled = pending.has(order.id);
         actions.append(cancel);
       }
       node.append(actions);
       return node;
-    }) : [empty("Nothing on order", "Looking for something specific? Ask at the counter below. Anything off the shelves can be ordered in.")]));
+    }) : [empty("Nothing on order", "Looking for something specific? Ask at the counter below. Anything off the shelves can be ordered in.")]);
   }
 
   function renderCollection() {
     const collection = [...(snapshot.collection || [])].reverse().slice(0, 12);
     $("#store-chosen-wrap").hidden = !collection.length;
-    $("#store-chosen").replaceChildren(...collection.map((item) => {
+    replaceContents("#store-chosen", collection.map((item) => {
       const record = item.record;
       const local = libraryAlbum(record) || record.playable;
       const row = element("article", "shop-chosen-record");
@@ -297,7 +317,7 @@ export function initRecordStore({ getLibrary, refreshLibrary, playAlbum, openAlb
       const status = local ? "Ready in your library" : acquiring ? "Preparing your audio" : item.acquisition?.status === "failed" ? "Couldn’t add the audio · try again" : "Audio not yet in your library";
       text.append(element("strong", "", record.title), element("span", "", record.artist), element("small", "", status));
       row.append(text);
-      const action = button(local ? "Play" : acquiring ? "Queued" : "Add / retry", () => { void choose(record); }, "shop-text-button");
+      const action = button(local ? "Play" : acquiring ? "Queued" : "Add / retry", () => { void choose(record); }, "shop-text-button", `choose:${record.id}`);
       action.disabled = pending.has(record.id) || acquiring;
       row.append(action);
       return row;
@@ -305,7 +325,7 @@ export function initRecordStore({ getLibrary, refreshLibrary, playAlbum, openAlb
   }
 
   function renderSearch() {
-    $("#store-search-results").replaceChildren(...searchResults.map((record) => recordCard(record, { search: true })));
+    replaceContents("#store-search-results", searchResults.map((record) => recordCard(record, { search: true })));
   }
 
   function render() {
@@ -322,7 +342,7 @@ export function initRecordStore({ getLibrary, refreshLibrary, playAlbum, openAlb
     $("#store-refresh").textContent = working ? "Staff are listening…" : "Ask the staff";
     $("#store-provider-note").textContent = recommendation.message || (working ? "Matching your collection with new records…" : "Discoveries based on your library, with ListenBrainz and MusicBrainz.");
     const staff = (snapshot.staffPicks || []).filter((record) => isStocked(record));
-    $("#store-staff-picks").replaceChildren(...(staff.length ? staff.map((record) => recordCard(record, { staff: true })) : [empty(working ? "The staff are listening to your collection" : "Your next favourite is out there", working ? "We’re checking similar artists and choosing a few albums for the shelf. You can browse while we work." : snapshot.profile?.albumCount ? "Ask the staff to match artists in your library with records you haven’t collected yet." : "Add albums to your local library, then ask the staff for recommendations. You can browse genres in the meantime.")]));
+    replaceContents("#store-staff-picks", staff.length ? staff.map((record) => recordCard(record, { staff: true })) : [empty(working ? "The staff are listening to your collection" : "Your next favourite is out there", working ? "We’re checking similar artists and choosing a few albums for the shelf. You can browse while we work." : snapshot.profile?.albumCount ? "Ask the staff to match artists in your library with records you haven’t collected yet." : "Add albums to your local library, then ask the staff for recommendations. You can browse genres in the meantime.")]);
     renderGenres();
     const crate = records().filter((record) => (record.genres || []).some((genre) => labelKey(genre) === labelKey(selectedGenre)));
     const filling = (snapshot.loadingGenres || []).some((genre) => labelKey(genre) === labelKey(selectedGenre));
@@ -331,8 +351,8 @@ export function initRecordStore({ getLibrary, refreshLibrary, playAlbum, openAlb
     $("#store-crate-name").textContent = selectedGenre;
     $("#store-crate-count").textContent = `${crate.length} record${crate.length === 1 ? "" : "s"} in this crate`;
     const vacant = empty("A little space in this crate", filling ? "We’re checking the catalogue for new stock. The crate will update when it arrives." : "Choose a genre to check for stock. If you have a particular album in mind, ask at the counter.");
-    if (!filling) vacant.append(button("Check for records", () => { void browse(selectedGenre); }, "shop-text-button shop-empty-action"));
-    $("#store-crate").replaceChildren(...(crate.length ? crate.map((record) => recordCard(record)) : [vacant]));
+    if (!filling) vacant.append(button("Check for records", () => { void browse(selectedGenre); }, "shop-text-button shop-empty-action", `browse:${labelKey(selectedGenre)}`));
+    replaceContents("#store-crate", crate.length ? crate.map((record) => recordCard(record)) : [vacant]);
     renderOrders();
     renderCollection();
     renderSearch();
@@ -362,12 +382,13 @@ export function initRecordStore({ getLibrary, refreshLibrary, playAlbum, openAlb
     if (focus) input.focus({ preventScroll: true });
     const value = input.value.trim();
     const version = ++searchVersion;
+    searchResults = [];
+    renderSearch();
     if (value.length < 2) {
+      $("#store-order-submit").disabled = false;
       $("#store-search-status").textContent = "Enter an artist or album name (at least two characters).";
       return;
     }
-    searchResults = [];
-    renderSearch();
     $("#store-search-status").textContent = "Checking the catalogue…";
     $("#store-order-submit").disabled = true;
     try {

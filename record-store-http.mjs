@@ -94,19 +94,39 @@ export function createRecordStoreHandler({
     if (age < retryIntervalMs || (!force && unchanged && ["ready", "empty"].includes(previous.status) && age < refreshIntervalMs)) return false;
     const attemptedAt = new Date(now()).toISOString();
     const status = { ...previous, attemptedAt, librarySignature: signature };
+    const discardIfLibraryChanged = async () => {
+      const latest = getLibrary();
+      if (latest && librarySignature(latest) === signature) return false;
+      // A completed empty scan clears personalised picks in the store. An
+      // unavailable scan preserves them until the current library is known.
+      await store.snapshot(latest);
+      if (!latest || latest.albums.length) {
+        await store.setRecommendations({
+          status: "idle", attemptedAt: "1970-01-01T00:00:00.000Z", librarySignature: null,
+          message: latest
+            ? "Your collection changed. The staff will find fresh matches on your next visit."
+            : "Your library is scanning. The staff will try again when it is ready."
+        });
+      }
+      return true;
+    };
     refreshJob = (async () => {
       await store.setRecommendations({ ...status, status: "loading", message: "The staff are finding records for your shelves." });
       try {
         const result = await catalogue.recommendations(profile);
+        if (await discardIfLibraryChanged()) return;
         if (result?.provider === "unavailable" && result.message?.startsWith("No new matching albums")) {
-          await store.setRecommendations({ ...status, status: "empty", message: result.message });
+          await store.ingest([], {
+            staffPickIds: [], profile: result.profile,
+            recommendations: { ...status, status: "empty", updatedAt: new Date(now()).toISOString(), message: result.message }
+          });
           return;
         }
         if (!result || result.provider === "unavailable") {
           throw errorWithStatus(result?.message || "External recommendations are temporarily unavailable.", 503);
         }
         await store.ingest(result.records || [], {
-          ...(result.staffPickIds?.length ? { staffPickIds: result.staffPickIds } : {}),
+          staffPickIds: result.staffPickIds || [],
           profile: result.profile,
           recommendations: {
             ...status, status: "ready", provider: result.provider,
@@ -114,6 +134,7 @@ export function createRecordStoreHandler({
           }
         });
       } catch (error) {
+        if (await discardIfLibraryChanged()) return;
         onError(error);
         await store.setRecommendations({
           ...status, status: "offline",

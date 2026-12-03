@@ -69,7 +69,7 @@ test("a damaged store is preserved while the owned-library API and UI still star
   assert.equal(await readFile(file, "utf8"), damaged);
 });
 
-test("an interrupted recommendation refresh recovers without dropping saved stock", { timeout: 10_000 }, async (t) => {
+test("an interrupted refresh settles after an empty library scan without dropping saved stock", { timeout: 10_000 }, async (t) => {
   const { base, file } = await launch(t, async (path) => {
     const store = await createRecordStore({ file: path, dailyTurnover: 0 });
     await store.ingest([{ id: "12345678-1234-1234-1234-123456789012", artist: "Fixture", title: "Preserved Sleeve", genres: ["rock"], source: "musicbrainz" }]);
@@ -79,7 +79,9 @@ test("an interrupted recommendation refresh recovers without dropping saved stoc
   assert.equal(response.status, 200);
   const shop = await response.json();
   assert.equal(shop.recommendations.status, "idle");
-  assert.match(shop.recommendations.message, /interrupted/);
+  assert.match(shop.recommendations.message, /Add albums to your library/);
+  assert.equal(shop.profile.albumCount, 0);
+  assert.deepEqual(shop.staffPicks, []);
   assert.equal(shop.stock[0].title, "Preserved Sleeve");
   assert.equal(JSON.parse(await readFile(file, "utf8")).recommendations.status, "idle");
 });

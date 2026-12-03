@@ -149,12 +149,48 @@ test("recommendation work runs in the background, is coalesced, and cannot be sp
   assert.equal(calls, 1);
 });
 
+test("an interrupted refresh immediately retries a non-empty library once and retains existing stock", async (t) => {
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  t.after(() => finish());
+  let calls = 0;
+  const picked = record(2, { reason: "Matched to Seed Artist.", basedOn: "Seed Artist" });
+  const { request, handler, store } = await harness(t, {
+    library: { albums: [{ id: "seed", artist: "Seed Artist", title: "Seed Album", trackIds: [] }], tracks: [] },
+    catalogue: { recommendations: async () => {
+      calls += 1;
+      await pending;
+      return { records: [picked], staffPickIds: [picked.id], provider: "listenbrainz" };
+    } }
+  });
+  await store.ingest([record(1)]);
+  await store.setRecommendations({
+    status: "loading", attemptedAt: "2026-12-03T04:00:00.000Z", librarySignature: "interrupted"
+  });
+  const first = await request();
+  assert.equal(first.status, 200);
+  assert.equal(first.body.recommendations.status, "loading");
+  assert.ok(first.body.stock.some((item) => item.id === record(1).id));
+  assert.equal(calls, 1);
+  await request();
+  await request("/refresh", {});
+  assert.equal(calls, 1);
+  finish();
+  await handler.idle();
+  const current = (await request()).body;
+  assert.equal(current.recommendations.status, "ready");
+  assert.deepEqual(current.staffPicks.map((item) => item.id), [picked.id]);
+  assert.ok(current.stock.some((item) => item.id === record(1).id));
+  assert.equal(calls, 1);
+});
+
 test("unavailable providers leave persisted stock and orders intact", async (t) => {
   const { request, handler, store } = await harness(t, {
     library: { albums: [{ id: "seed", artist: "Seed", title: "Seed", trackIds: [] }], tracks: [] },
     catalogue: { recommendations: async () => { throw new Error("offline"); } }
   });
-  await store.ingest([record(1), record(2)]);
+  const cachedPick = record(1, { reason: "Matched to Seed through listener similarity.", basedOn: "Seed" });
+  await store.ingest([cachedPick, record(2)], { staffPickIds: [cachedPick.id] });
   await store.ingest([record(100)], { catalogueOnly: true });
   await store.placeOrder(record(100).id);
   await request();
@@ -162,7 +198,134 @@ test("unavailable providers leave persisted stock and orders intact", async (t) 
   const current = (await request()).body;
   assert.equal(current.recommendations.status, "offline");
   assert.ok(current.stock.find((item) => item.id === record(1).id));
+  assert.deepEqual(current.staffPicks.map((item) => item.id), [cachedPick.id]);
   assert.equal(current.orders.length, 1);
+});
+
+test("successful recommendations replace prior candidates and successful no-matches clear picks without removing stock", async (t) => {
+  const oldPick = record(1, { reason: "Matched to Old Seed.", basedOn: "Old Seed" });
+  const newPick = record(2, { reason: "Matched to New Seed.", basedOn: "New Seed" });
+  let result = { records: [oldPick], staffPickIds: [oldPick.id], provider: "listenbrainz" };
+  const { request, handler, store, setLibrary, advance } = await harness(t, {
+    library: { albums: [{ id: "old-seed", artist: "Old Seed", title: "Old Album", trackIds: [] }], tracks: [] },
+    catalogue: { recommendations: async () => result }
+  });
+  await request();
+  await handler.idle();
+  assert.deepEqual((await request()).body.staffPicks.map((item) => item.id), [oldPick.id]);
+  await store.ingest([record(100)], { catalogueOnly: true });
+  await store.placeOrder(record(100).id);
+
+  setLibrary({ albums: [{ id: "new-seed", artist: "New Seed", title: "New Album", trackIds: [] }], tracks: [] });
+  result = { records: [newPick], staffPickIds: [newPick.id], provider: "listenbrainz" };
+  advance(6 * 60_000);
+  await request();
+  await handler.idle();
+  let current = (await request()).body;
+  assert.deepEqual(current.staffPicks.map((item) => item.id), [newPick.id]);
+  assert.ok(current.stock.some((item) => item.id === oldPick.id));
+
+  result = { records: [], staffPickIds: [], provider: "unavailable", message: "No new matching albums were found for this library yet." };
+  advance(6 * 60_000);
+  await request("/refresh", {});
+  await handler.idle();
+  current = (await request()).body;
+  assert.equal(current.recommendations.status, "empty");
+  assert.deepEqual(current.staffPicks, []);
+  assert.ok(current.stock.some((item) => item.id === oldPick.id));
+  assert.ok(current.stock.some((item) => item.id === newPick.id));
+  assert.equal(current.orders.length, 1);
+});
+
+test("successful empty batches clear previous picks even when the provider omits preferred IDs", async (t) => {
+  const cachedPick = record(1, { reason: "Matched to Seed.", basedOn: "Seed" });
+  const { request, handler, store } = await harness(t, {
+    library: { albums: [{ id: "seed", artist: "Seed", title: "Album", trackIds: [] }], tracks: [] },
+    catalogue: { recommendations: async () => ({ records: [], provider: "musicbrainz" }) }
+  });
+  await store.ingest([cachedPick], { staffPickIds: [cachedPick.id] });
+  await request();
+  await handler.idle();
+  const current = (await request()).body;
+  assert.deepEqual(current.staffPicks, []);
+  assert.ok(current.stock.some((item) => item.id === cachedPick.id));
+});
+
+test("an empty completed library clears old picks and cannot be overwritten by an earlier refresh", async (t) => {
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  t.after(() => finish());
+  const cachedPick = record(1, { reason: "Matched to Old Seed.", basedOn: "Old Seed" });
+  const stalePick = record(2, { reason: "Also matched to Old Seed.", basedOn: "Old Seed" });
+  let calls = 0;
+  const { request, handler, store, setLibrary, advance } = await harness(t, {
+    library: { albums: [{ id: "seed", artist: "Old Seed", title: "Album", trackIds: [] }], tracks: [] },
+    catalogue: { recommendations: async () => {
+      calls += 1;
+      await pending;
+      return { records: [stalePick], staffPickIds: [stalePick.id], provider: "listenbrainz" };
+    } }
+  });
+  await store.ingest([cachedPick], { staffPickIds: [cachedPick.id] });
+  await store.ingest([record(100)], { catalogueOnly: true });
+  await store.placeOrder(record(100).id);
+  await request();
+  setLibrary(undefined);
+  assert.deepEqual((await request()).body.staffPicks.map((item) => item.id), [cachedPick.id]);
+  setLibrary({ albums: [], tracks: [] });
+  assert.deepEqual((await request()).body.staffPicks, []);
+  finish();
+  await handler.idle();
+  advance(6 * 60_000);
+  const current = (await request()).body;
+  assert.equal(current.profile.albumCount, 0);
+  assert.equal(current.recommendations.status, "idle");
+  assert.match(current.recommendations.message, /Add albums/);
+  assert.deepEqual(current.staffPicks, []);
+  assert.ok(current.stock.some((item) => item.id === cachedPick.id));
+  assert.equal(current.orders.length, 1);
+  assert.equal(store.getRecord(stalePick.id), null);
+  assert.equal(calls, 1);
+});
+
+test("changed libraries discard stale recommendation success or failure and can refresh immediately", async (t) => {
+  for (const fail of [false, true]) {
+    await t.test(fail ? "stale failure" : "stale success", async (t) => {
+      let finish;
+      const pending = new Promise((resolve) => { finish = resolve; });
+      t.after(() => finish());
+      const oldPick = record(1, { reason: "Matched to Old Seed.", basedOn: "Old Seed" });
+      const newPick = record(2, { reason: "Matched to New Seed.", basedOn: "New Seed" });
+      const seeds = [];
+      const { request, handler, store, setLibrary } = await harness(t, {
+        library: { albums: [{ id: "old-seed", artist: "Old Seed", title: "Old Album", trackIds: [] }], tracks: [] },
+        catalogue: { recommendations: async (profile) => {
+          seeds.push(profile.albums[0].artist);
+          if (seeds.length === 1) {
+            await pending;
+            if (fail) throw new Error("Old profile lookup failed.");
+            return { records: [oldPick], staffPickIds: [oldPick.id], provider: "listenbrainz" };
+          }
+          return { records: [newPick], staffPickIds: [newPick.id], provider: "listenbrainz" };
+        } }
+      });
+      await request();
+      setLibrary({ albums: [{ id: "new-seed", artist: "New Seed", title: "New Album", trackIds: [] }], tracks: [] });
+      await request();
+      finish();
+      await handler.idle();
+      const discarded = await store.snapshot();
+      assert.equal(discarded.recommendations.status, "idle");
+      assert.equal(discarded.profile.artists[0].name, "New Seed");
+      assert.equal(store.getRecord(oldPick.id), null);
+      await request();
+      await handler.idle();
+      const current = (await request()).body;
+      assert.deepEqual(seeds, ["Old Seed", "New Seed"]);
+      assert.equal(current.recommendations.status, "ready");
+      assert.deepEqual(current.staffPicks.map((item) => item.id), [newPick.id]);
+    });
+  }
 });
 
 test("store HTTP boundary rejects forged records, wrong methods, forms, and cross-origin mutations", async (t) => {

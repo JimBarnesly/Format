@@ -169,6 +169,26 @@ test("staff picks are stocked and genre capacities apply to multi-genre records"
   assert((await store.snapshot()).staffPicks.some((record) => record.id === "pick-2"));
 });
 
+test("promoting a canonical staff pick preserves its stocked alias's filing and shelf dates", async (t) => {
+  const f = await fixture(t, { crateSize: 1 });
+  await f.store.ingest([
+    { id: "local-alias", artist: "Artist A", title: "Album A", genres: ["Rock"] },
+    { id: "jazz", artist: "Artist J", title: "Album J", genres: ["Jazz"] }
+  ]);
+  const original = JSON.parse(await readFile(f.file, "utf8")).stock.find((entry) => entry.recordId === "local-alias");
+  const snapshot = await f.store.ingest([
+    { id: "canonical", artist: "Artist A", title: "Album A", genres: ["Jazz"], reason: "Related to a library artist.", basedOn: "Library Artist" }
+  ], { staffPickIds: ["canonical"] });
+  assert.deepEqual(snapshot.genres, [{ name: "Jazz", count: 1 }, { name: "Rock", count: 1 }]);
+  assert.equal(snapshot.stock.length, 2);
+  assert.equal(snapshot.staffPicks[0].id, "canonical");
+  assert.deepEqual(snapshot.staffPicks[0].genres, ["Rock"]);
+  const promoted = JSON.parse(await readFile(f.file, "utf8")).stock.find((entry) => entry.recordId === "canonical");
+  assert.deepEqual(promoted, { ...original, recordId: "canonical" });
+  const restarted = await createRecordStore(f.configuration);
+  assert.deepEqual(inventory(await restarted.snapshot()), inventory(snapshot));
+});
+
 test("library rescans update ownership without losing external records or playable collection", async (t) => {
   const { store } = await fixture(t, { dailyTurnover: 0 });
   const remote = { id: "remote", artist: "The Artist", title: "The Album", genres: ["Rock"], cover: "https://example.com/art.jpg" };
@@ -204,6 +224,63 @@ test("sold staff picks yield to other stocked matches without recommending gener
   assert(snapshot.staffPicks.every((record) => record.id !== "genre-only" && record.id !== matched[0].id));
   await store.ingest([{ ...matched[1], reason: "Filed under Rock in the MusicBrainz catalogue.", basedOn: "Rock" }]);
   assert.equal(store.getRecord(matched[1].id).reason, "For fans of a library artist.");
+});
+
+test("recommendation batches replace fallback candidates while genre and search ingests preserve them", async (t) => {
+  const { store } = await fixture(t, { crateSize: 24, dailyTurnover: 0 });
+  const oldMatches = records(6).map((record) => ({ ...record, reason: "For fans of Old Seed.", basedOn: "Old Seed", source: "listenbrainz" }));
+  await store.ingest(oldMatches, { staffPickIds: oldMatches.slice(0, 2).map((record) => record.id) });
+  const currentMatches = records(8).map((record, index) => ({
+    ...record, id: `current-${index}`, artist: `Current Artist ${index}`, title: `Current Album ${index}`,
+    reason: "For fans of Current Seed.", basedOn: "Current Seed", source: "listenbrainz"
+  }));
+  let snapshot = await store.ingest(currentMatches, { staffPickIds: currentMatches.slice(0, 2).map((record) => record.id) });
+  assert.equal(snapshot.staffPicks.length, 6);
+  assert(snapshot.staffPicks.every((record) => record.basedOn === "Current Seed"));
+  assert(oldMatches.every((record) => snapshot.stock.some((entry) => entry.id === record.id)));
+  await store.collect(currentMatches[0].id);
+  snapshot = (await store.collect(currentMatches[1].id)).snapshot;
+  assert.deepEqual(snapshot.staffPicks.map((record) => record.id).sort(), currentMatches.slice(2).map((record) => record.id).sort());
+  await store.ingest([{ ...currentMatches[2], reason: "Filed under Rock in the MusicBrainz catalogue.", basedOn: "Rock" }]);
+  snapshot = await store.ingest([{ ...currentMatches[3], reason: "", basedOn: "" }], { catalogueOnly: true });
+  assert.equal(snapshot.staffPicks.length, 6);
+  assert(snapshot.staffPicks.every((record) => record.reason === "For fans of Current Seed." && record.basedOn === "Current Seed"));
+  const cleared = await store.ingest([], { staffPickIds: [] });
+  assert.deepEqual(cleared.staffPicks, []);
+  assert.deepEqual(inventory(cleared), inventory(snapshot));
+});
+
+test("a completed empty library clears cached recommendations without losing external stock or orders", async (t) => {
+  const f = await fixture(t, { dailyTurnover: 0 });
+  await f.store.snapshot({
+    albums: [{ id: "seed", artist: "Library Artist", title: "Owned Album", genre: "Rock", trackIds: ["audio"] }],
+    tracks: [{ id: "audio" }]
+  });
+  const matched = records(4).map((record) => ({ ...record, reason: "For fans of Library Artist.", basedOn: "Library Artist", source: "listenbrainz" }));
+  await f.store.ingest(matched, {
+    staffPickIds: matched.slice(0, 2).map((record) => record.id),
+    recommendations: { status: "ready", attemptedAt: new Date(START).toISOString(), updatedAt: new Date(START).toISOString(), librarySignature: "old-library" }
+  });
+  await f.store.ingest([{ id: "special", artist: "Special Artist", title: "Special Album", genres: ["Rock"] }], { catalogueOnly: true });
+  const { order } = await f.store.placeOrder("special");
+  const before = await f.store.snapshot();
+  const restarted = await createRecordStore(f.configuration);
+  const scanning = await restarted.snapshot(undefined);
+  assert.deepEqual(scanning.staffPicks.map((record) => record.id), before.staffPicks.map((record) => record.id));
+  assert.equal(scanning.recommendations.status, "ready");
+  const empty = await restarted.snapshot({ albums: [], tracks: [] });
+  assert.deepEqual(empty.staffPicks, []);
+  assert.equal(empty.recommendations.status, "idle");
+  assert.match(empty.recommendations.message, /Add albums to your library/);
+  assert.equal(empty.recommendations.attemptedAt, null);
+  assert.equal(empty.recommendations.updatedAt, null);
+  assert.equal(empty.recommendations.librarySignature, null);
+  assert.deepEqual(inventory(empty), inventory(before).filter((record) => record.id !== "local:seed"));
+  assert.equal(empty.orders[0].id, order.id);
+  assert.equal(empty.orders[0].status, "ordered");
+  const saved = JSON.parse(await readFile(f.file, "utf8"));
+  assert.deepEqual(saved.staffPickIds, []);
+  assert(saved.records.every((record) => !record.staffCandidate));
 });
 
 test("refreshing staff picks never resurrects a recently sold record or refiles the stock", async (t) => {
@@ -283,6 +360,29 @@ test("cancelled orders are idempotent and can be reordered with a new server dat
   assert.notEqual(next.order.id, first.order.id);
   assert.equal(next.order.orderedAt, new Date(START + DAY).toISOString());
   await assert.rejects(f.store.cancelOrder("missing"), (error) => error.status === 404);
+});
+
+test("cancelling after an absence advances reserved stock before releasing it", async (t) => {
+  const f = await fixture(t, { crateSize: 1, dailyTurnover: 0.5 });
+  const record = records(1)[0];
+  await f.store.ingest([record]);
+  const soldAt = JSON.parse(await readFile(f.file, "utf8")).stock[0].soldAt;
+  f.at(soldAt + 1);
+  const { order } = await f.store.placeOrder(record.id);
+  const secondFile = join(f.root, "absent.json");
+  await writeFile(secondFile, await readFile(f.file));
+  const absent = await createRecordStore({ ...f.configuration, file: secondFile });
+  const cancelledAt = soldAt + 1 + 30 * DAY;
+  f.at(cancelledAt);
+  assert.equal((await f.store.snapshot()).stock.length, 0);
+  const frequentResult = await f.store.cancelOrder(order.id);
+  const absentResult = await absent.cancelOrder(order.id);
+  assert.deepEqual(inventory(absentResult.snapshot), inventory(frequentResult.snapshot));
+  assert.equal(absentResult.order.cancelledAt, new Date(cancelledAt).toISOString());
+  assert.equal(absentResult.snapshot.lastUpdatedAt, absentResult.order.cancelledAt);
+  assert.equal(absentResult.snapshot.stock.length, 1);
+  assert.equal(absentResult.snapshot.stock[0].stockedAt, absentResult.order.cancelledAt);
+  assert.deepEqual(JSON.parse(await readFile(secondFile, "utf8")).stock, JSON.parse(await readFile(f.file, "utf8")).stock);
 });
 
 test("recommendation status and cached profile survive restarts; returned objects are isolated", async (t) => {

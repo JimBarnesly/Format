@@ -189,6 +189,14 @@ export async function createRecordStore(options = {}) {
     const ranked = (map) => [...map.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
     state.profile = { ...state.profile, albumCount: library.albums.length, artistCount: artists.size, artists: ranked(artists), genres: ranked(genres) };
     state.stock = state.stock.filter((entry) => find(entry.recordId)?.stockEligible);
+    if (!library.albums.length) {
+      state.staffPickIds = [];
+      for (const record of state.records) record.staffCandidate = false;
+      state.recommendations = {
+        ...state.recommendations, status: "idle", attemptedAt: null, updatedAt: null, librarySignature: null,
+        message: "Add albums to your library so the staff can get to know your taste."
+      };
+    }
   }
 
   function indexLibrary() {
@@ -264,7 +272,11 @@ export async function createRecordStore(options = {}) {
       if (!record?.stockEligible || reserved.has(albumKey(record))) continue;
       if (state.cooldowns.some((entry) => entry.key === albumKey(record) && entry.until > time)) continue;
       const existing = state.stock.find((entry) => keyFor(entry.recordId) === albumKey(record));
-      if (existing) { existing.recordId = record.id; continue; }
+      if (existing) {
+        record.genres = [...find(existing.recordId).genres];
+        existing.recordId = record.id;
+        continue;
+      }
       while (!fits(record)) {
         const crowded = record.genres.filter((genre) => state.stock.filter((entry) => find(entry.recordId).genres.some((value) => normal(value) === normal(genre))).length >= state.settings.crateSize);
         const evict = state.stock.find((entry) => !preferredKeys.has(keyFor(entry.recordId)) && find(entry.recordId).genres.some((genre) => crowded.some((value) => normal(value) === normal(genre))));
@@ -388,10 +400,12 @@ export async function createRecordStore(options = {}) {
         const canonical = records.map(normalizeRecord);
         const time = Math.max(state.advancedAt, clock());
         advance(time);
+        const replacesStaffPicks = settings.staffPickIds !== undefined;
+        if (replacesStaffPicks) for (const record of state.records) record.staffCandidate = false;
         for (const record of canonical) {
           const previous = find(record.id);
           const stockEligible = Boolean(previous?.stockEligible || !settings.catalogueOnly);
-          const matched = settings.staffPickIds !== undefined && record.source !== "library" && Boolean(record.reason && record.basedOn) && !/^Filed under\b/i.test(record.reason);
+          const matched = replacesStaffPicks && record.source !== "library" && Boolean(record.reason && record.basedOn) && !/^Filed under\b/i.test(record.reason);
           const staffCandidate = Boolean(previous?.staffCandidate || matched);
           // A later genre lookup must not erase a real personalised explanation.
           const explanation = previous?.staffCandidate && !matched ? { reason: previous.reason, basedOn: previous.basedOn } : {};
@@ -456,7 +470,10 @@ export async function createRecordStore(options = {}) {
         const order = state.orders.find((item) => item.id === orderId);
         if (!order) throw fail("Order not found.", 404);
         if (order.status === "collected") throw fail("A collected order cannot be cancelled.", 409);
-        if (order.status !== "cancelled") { order.status = "cancelled"; order.cancelledAt = iso(Math.max(state.advancedAt, clock())); }
+        const time = Math.max(state.advancedAt, clock());
+        advance(time);
+        if (order.status !== "cancelled") { order.status = "cancelled"; order.cancelledAt = iso(time); }
+        fill(time);
         return { order: { ...clone(order), record: decorate(find(order.recordId)) }, snapshot: view() };
       });
     },
